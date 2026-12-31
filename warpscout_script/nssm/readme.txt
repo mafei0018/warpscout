@@ -1,6 +1,7 @@
 warp-auto 服务（先运行warpscout.exe注册账号）
-
+同一文件夹中需要warpscout.exe和nssm.exe
 管理员身份打开 PowerShell 安装脚本
+切换目录
 cd D:\nssm
 
 Set-ExecutionPolicy -Scope Process Bypass -Force
