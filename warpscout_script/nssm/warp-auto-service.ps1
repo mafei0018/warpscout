@@ -1,4 +1,4 @@
-﻿# ============================================================
+# ============================================================
 # WARP AUTO FAILOVER SOCKS5
 # Priority: MASQUE -> MASQUE-H2
 # Multiple endpoint failover
@@ -18,7 +18,6 @@ try {
 $ErrorActionPreference = "Stop"
 
 # Prefer TLS 1.2 for Windows PowerShell/.NET Framework HTTPS probes.
-# This avoids relying on legacy .NET default protocol negotiation.
 try {
     [Net.ServicePointManager]::SecurityProtocol = [Net.SecurityProtocolType]::Tls12
 } catch {}
@@ -46,6 +45,14 @@ $HealthFailureThreshold = 2     # Re-scan after 2 consecutive failures
 $RescanDelay = 15                # Wait before a full re-scan
 
 $TestURL = "https://www.cloudflare.com/cdn-cgi/trace"
+
+# --- WARP state gate ---
+# 每次健康检测做 N 次探测，间隔 S 秒。
+# 任意一次 warp 等于 on 或 plus -> 节点健康，停止本轮探测，不换节点。
+# N 次全部不是 on/plus（或探测失败）-> 节点有问题，换节点。
+$WarpProbeCount      = 3                 # 最多探测次数（可设置）
+$WarpProbeInterval   = 10                # 每次探测间隔秒数（可设置）
+$AllowedWarpStates   = @("on", "plus")   # 允许的 warp 状态
 
 # Local internet gate: ping 1.1.1.1 before any scan/connect.
 $LocalPingTarget       = "1.1.1.1"
@@ -80,7 +87,6 @@ function Invoke-LogCleanup {
     $Deleted = 0
     $Failed = 0
 
-    # Script logs, scan stdout/stderr, and endpoint stdout/stderr.
     if (Test-Path -LiteralPath $LogDir) {
         Get-ChildItem -LiteralPath $LogDir -File -ErrorAction SilentlyContinue |
             Where-Object { $_.LastWriteTime -lt $Cutoff } |
@@ -94,8 +100,6 @@ function Invoke-LogCleanup {
             }
     }
 
-    # warpscout writes timestamped reports beside warpscout.exe.
-    # Use the executable's directory, not the PowerShell script directory.
     $WarpscoutDir = Split-Path -Parent $Exe
 
     if (![string]::IsNullOrWhiteSpace($WarpscoutDir) -and
@@ -155,7 +159,6 @@ function Write-FileLog {
     $Time = Get-Date -Format "yyyy-MM-dd HH:mm:ss"
     $LogFile = Join-Path $LogDir "warp-auto.log"
 
-    # Rotate the script log at 5 MB to prevent unbounded growth.
     if ((Test-Path -LiteralPath $LogFile) -and
         ( (Get-Item -LiteralPath $LogFile).Length -ge 5MB )) {
         $Archive = Join-Path $LogDir ("warp-auto-" + (Get-Date -Format "yyyyMMdd-HHmmss") + ".log")
@@ -167,7 +170,6 @@ function Write-FileLog {
 
 # ------------------------------------------------------------
 # LOCAL INTERNET CHECK (ping 1.1.1.1)
-# Returns $true if the host itself has outbound connectivity.
 # ------------------------------------------------------------
 
 function Test-LocalInternet {
@@ -199,7 +201,6 @@ function Test-LocalInternet {
     }
 }
 
-# Block until local internet is available; retry every N seconds.
 function Wait-LocalInternet {
     while ($true) {
         if (Test-LocalInternet) {
@@ -221,9 +222,6 @@ function Wait-LocalInternet {
 # ------------------------------------------------------------
 
 function Test-PortAvailable {
-    # Preferred path: NetTCPIP cmdlet (Windows 10 / Server 2016+).
-    # Fallback: try binding the port directly, so the check still
-    # works on older Windows where Get-NetTCPConnection is absent.
     if (Get-Command Get-NetTCPConnection -ErrorAction SilentlyContinue) {
         $Connection = Get-NetTCPConnection `
             -LocalPort $ListenPort `
@@ -240,7 +238,6 @@ function Test-PortAvailable {
         return $true
     }
 
-    # Fallback for systems without Get-NetTCPConnection.
     $Listener = $null
     try {
         $Listener = New-Object System.Net.Sockets.TcpListener(
@@ -259,6 +256,7 @@ function Test-PortAvailable {
         }
     }
 }
+
 # ------------------------------------------------------------
 # STOP PROCESS
 # ------------------------------------------------------------
@@ -345,7 +343,6 @@ function Get-WarpEndpoints {
 
     $Text = $Output -join "`n"
 
-    # Extract IPv4:port endpoints from warpscout scan output
     $Endpoints = @(
         [regex]::Matches(
             $Text,
@@ -386,7 +383,6 @@ function Test-SocksListening {
     }
 }
 
-
 function Wait-AsyncTask {
     param(
         [Parameter(Mandatory=$true)]$Task,
@@ -398,8 +394,6 @@ function Wait-AsyncTask {
         $Completed = $Task.Wait([int]$TimeoutMs)
     }
     catch {
-        # Task.Wait wraps the real network exception in AggregateException.
-        # GetAwaiter().GetResult() rethrows the underlying exception.
         try {
             $Task.GetAwaiter().GetResult()
         }
@@ -413,7 +407,6 @@ function Wait-AsyncTask {
         throw ("{0} timed out after {1} ms" -f $Operation, $TimeoutMs)
     }
 
-    # Observe any fault/cancellation and surface its actual exception.
     try {
         $Task.GetAwaiter().GetResult()
     }
@@ -427,8 +420,7 @@ function Wait-AsyncTask {
 # ------------------------------------------------------------
 # REAL WARP CONNECTIVITY TEST
 # Native .NET SOCKS5 + TLS + HTTP. No curl/wget dependency.
-# Uses SOCKS5 domain-name mode so DNS is resolved by the proxy.
-# Compatible with Windows PowerShell 5.1 / .NET Framework.
+# Returns structured result incl. warp= state from trace body.
 # ------------------------------------------------------------
 
 function Read-ExactBytes {
@@ -463,13 +455,20 @@ function Test-WarpConnectivity {
     $TlsStream = $null
     $Stopwatch = [System.Diagnostics.Stopwatch]::StartNew()
 
+    $Result = [pscustomobject]@{
+        Ok         = $false
+        WarpState  = $null
+        StatusCode = $null
+        Body       = $null
+        Error      = $null
+    }
+
     try {
         $Uri = [Uri]$URL
         if ($Uri.Scheme -ne "https") {
             throw "Only HTTPS probe URLs are supported: $URL"
         }
 
-        # Parse 127.0.0.1:1080 from socks5h://127.0.0.1:1080
         $ProxyUri = [Uri]("http://" + ($ProxyAddress -replace '^socks5h?://', ''))
         $ProxyHost = $ProxyUri.Host
         $ProxyPort = $ProxyUri.Port
@@ -482,7 +481,7 @@ function Test-WarpConnectivity {
         $NetworkStream.ReadTimeout = $HttpProbeTimeout
         $NetworkStream.WriteTimeout = $HttpProbeTimeout
 
-        # SOCKS5 greeting: version 5, one method, no authentication.
+        # SOCKS5 greeting
         $Greeting = [byte[]](0x05, 0x01, 0x00)
         $NetworkStream.Write($Greeting, 0, $Greeting.Length)
         $GreetingReply = Read-ExactBytes -Stream $NetworkStream -Count 2 -TimeoutMs $HttpProbeTimeout
@@ -491,7 +490,7 @@ function Test-WarpConnectivity {
             throw ("SOCKS5 no-auth negotiation rejected (reply {0}/{1})" -f $GreetingReply[0], $GreetingReply[1])
         }
 
-        # SOCKS5 CONNECT request using a domain name (ATYP=3).
+        # SOCKS5 CONNECT (domain mode)
         $HostBytes = [System.Text.Encoding]::ASCII.GetBytes($Uri.DnsSafeHost)
         if ($HostBytes.Length -lt 1 -or $HostBytes.Length -gt 255) {
             throw "Target hostname length is invalid"
@@ -514,10 +513,9 @@ function Test-WarpConnectivity {
             throw ("SOCKS5 CONNECT failed, reply code 0x{0:X2}" -f $ReplyHead[1])
         }
 
-        # Consume the variable-length bound address and port.
         switch ($ReplyHead[3]) {
-            0x01 { $TailCount = 6 } # IPv4 + port
-            0x04 { $TailCount = 18 } # IPv6 + port
+            0x01 { $TailCount = 6 }
+            0x04 { $TailCount = 18 }
             0x03 {
                 $LenByte = Read-ExactBytes -Stream $NetworkStream -Count 1 -TimeoutMs $HttpProbeTimeout
                 $TailCount = [int]$LenByte[0] + 2
@@ -526,12 +524,10 @@ function Test-WarpConnectivity {
         }
         [void](Read-ExactBytes -Stream $NetworkStream -Count $TailCount -TimeoutMs $HttpProbeTimeout)
 
-        # TLS over the established SOCKS5 tunnel; validate the certificate.
+        # TLS
         $TlsStream = New-Object System.Net.Security.SslStream($NetworkStream, $false)
         $TlsStream.ReadTimeout = $HttpProbeTimeout
         $TlsStream.WriteTimeout = $HttpProbeTimeout
-        # Explicit TLS 1.2 is broadly supported by Cloudflare and avoids
-        # legacy .NET Framework default-protocol negotiation failures.
         $AuthTask = $TlsStream.AuthenticateAsClientAsync(
             $Uri.DnsSafeHost,
             $null,
@@ -547,7 +543,6 @@ function Test-WarpConnectivity {
         $TlsStream.Write($RequestBytes, 0, $RequestBytes.Length)
         $TlsStream.Flush()
 
-        # Read the status line (bounded read, no full response download).
         $Reader = New-Object System.IO.StreamReader($TlsStream, [System.Text.Encoding]::ASCII, $false, 1024, $true)
         $StatusLine = $Reader.ReadLine()
         if ([string]::IsNullOrWhiteSpace($StatusLine)) {
@@ -562,9 +557,26 @@ function Test-WarpConnectivity {
             throw "HTTP probe returned status $StatusCode"
         }
 
+        # Consume headers, read body, parse warp= state.
+        while ($true) {
+            $Line = $Reader.ReadLine()
+            if ($null -eq $Line -or $Line -eq "") { break }
+        }
+        $Body = $Reader.ReadToEnd()
+
+        $WarpState = $null
+        if ($Body -match '(?m)^\s*warp\s*=\s*(\S+)\s*$') {
+            $WarpState = $Matches[1].Trim().ToLowerInvariant()
+        }
+
+        $Result.Ok         = $true
+        $Result.WarpState  = $WarpState
+        $Result.StatusCode = $StatusCode
+        $Result.Body       = $Body
+
         $Stopwatch.Stop()
-        Write-FileLog "Connectivity test passed: $ProxyAddress status=$StatusCode elapsed_ms=$($Stopwatch.ElapsedMilliseconds)"
-        return $true
+        Write-FileLog "Connectivity probe: $ProxyAddress status=$StatusCode warp=$WarpState elapsed_ms=$($Stopwatch.ElapsedMilliseconds)"
+        return $Result
     }
     catch {
         $Stopwatch.Stop()
@@ -572,21 +584,67 @@ function Test-WarpConnectivity {
         if ($_.Exception.InnerException) {
             $ErrorText = $_.Exception.InnerException.Message
         }
-        Write-Log "Connectivity test failed: $ErrorText" "Yellow"
-        Write-FileLog "Connectivity test failed: $ErrorText"
+        $Result.Error = $ErrorText
+        Write-Log "Connectivity probe failed: $ErrorText" "Yellow"
+        Write-FileLog "Connectivity probe failed: $ErrorText"
 
-        # Extra diagnostic: is the host itself offline?
         if (!(Test-LocalInternet)) {
             Write-Log "Diagnosis: local internet is DOWN (ping $LocalPingTarget failed)." "Red"
             Write-FileLog "Diagnosis: local internet down during connectivity test"
         }
-        return $false
+        return $Result
     }
     finally {
         if ($TlsStream) { $TlsStream.Dispose() }
         if ($NetworkStream) { $NetworkStream.Dispose() }
         if ($Client) { $Client.Close() }
     }
+}
+
+# ------------------------------------------------------------
+# NODE HEALTHY GATE
+# Probe up to N times, interval S seconds.
+# Any single probe with warp=on or warp=plus -> healthy immediately,
+# stop probing, keep node.
+# All N probes without on/plus (or probe errors) -> unhealthy, switch node.
+# ------------------------------------------------------------
+
+function Test-WarpNodeHealthy {
+    param(
+        [string]$ProxyAddress,
+        [string]$URL,
+        [int]$ProbeCount = $WarpProbeCount,
+        [int]$IntervalSeconds = $WarpProbeInterval,
+        [string[]]$AllowedStates = $AllowedWarpStates
+    )
+
+    for ($i = 1; $i -le $ProbeCount; $i++) {
+        $Probe = Test-WarpConnectivity -ProxyAddress $ProxyAddress -URL $URL
+
+        if (-not $Probe.Ok) {
+            Write-Log "Node probe $i/${ProbeCount} failed: $($Probe.Error)" "Yellow"
+            Write-FileLog "NODE PROBE ERROR pass=$i/$ProbeCount"
+            # probe error does not immediately kill; continue to next probe
+        }
+        else {
+            $State = $Probe.WarpState
+            if (-not [string]::IsNullOrWhiteSpace($State) -and ($AllowedStates -contains $State)) {
+                Write-Log "Node probe $i/${ProbeCount} OK: warp=$State -> node healthy, stop probing" "Green"
+                Write-FileLog "NODE OK pass=$i/$ProbeCount warp=$State"
+                return $true
+            }
+            Write-Log "Node probe $i/${ProbeCount}: warp=$State (not on/plus)" "Yellow"
+            Write-FileLog "NODE PROBE pass=$i/$ProbeCount warp=$State"
+        }
+
+        if ($i -lt $ProbeCount -and $IntervalSeconds -gt 0) {
+            Start-Sleep -Seconds $IntervalSeconds
+        }
+    }
+
+    Write-Log "Node unhealthy: $ProbeCount/$ProbeCount probes did not see warp=on/plus" "Red"
+    Write-FileLog "NODE BAD passes=$ProbeCount/$ProbeCount"
+    return $false
 }
 
 # ------------------------------------------------------------
@@ -674,10 +732,10 @@ function Test-WarpEndpoint {
     Write-Log "SOCKS5 listener started on ${ListenIP}:${ListenPort}" "Green"
 
     # --------------------------------------------------------
-    # REAL NETWORK TEST
+    # REAL NETWORK TEST (warp on/plus gate)
     # --------------------------------------------------------
 
-    Write-Log "Testing real WARP connectivity..." "Cyan"
+    Write-Log "Testing real WARP connectivity (warp on/plus gate)..." "Cyan"
 
     $Connected = $false
     $TestDeadline = (Get-Date).AddSeconds($StartupTimeout)
@@ -692,7 +750,7 @@ function Test-WarpEndpoint {
 
         $ProxyAddress = "socks5h://127.0.0.1:$ListenPort"
 
-        if (Test-WarpConnectivity -ProxyAddress $ProxyAddress -URL $TestURL) {
+        if (Test-WarpNodeHealthy -ProxyAddress $ProxyAddress -URL $TestURL) {
             $Connected = $true
             break
         }
@@ -739,8 +797,6 @@ function Stop-CurrentWarp {
 
 # ------------------------------------------------------------
 # MAIN SUPERVISOR
-# NSSM runs this script continuously as a Windows service.
-# On health failure: stop current tunnel -> rescan all endpoints.
 # ------------------------------------------------------------
 
 Write-Host ""
@@ -753,14 +809,14 @@ Write-Host "Priority     : MASQUE -> MASQUE-H2"
 Write-Host "Test URL     : $TestURL"
 Write-Host "Local gate   : ping $LocalPingTarget every $LocalPingRetrySeconds s"
 Write-Host "Health check : every $HealthCheckInterval seconds"
-Write-Host "Fail count   : $HealthFailureThreshold consecutive failures"
+Write-Host "Warp gate    : $WarpProbeCount probes x $WarpProbeInterval s, any on/plus = healthy"
+Write-Host "Allowed warp : $($AllowedWarpStates -join ', ')"
 Write-Host "Log dir      : $LogDir"
 
 Write-FileLog "========== WARP AUTO FAILOVER SERVICE STARTED =========="
 Write-Log "Log retention: $LogRetentionDays days; cleanup interval: $CleanupIntervalHours hours." "DarkGray"
 Invoke-LogCleanup
 
-# Startup local internet gate (does not exit; main loop will wait).
 Write-Log "Checking local internet (ping $LocalPingTarget)..." "Cyan"
 if (!(Test-LocalInternet)) {
     Write-Log "Local internet unavailable at startup. Will retry every $LocalPingRetrySeconds seconds." "Yellow"
@@ -772,7 +828,6 @@ try {
         try {
             Invoke-LogCleanup
 
-            # Gate: require local internet before scanning/connecting.
             if (!(Test-LocalInternet)) {
                 Write-Log "Local internet unavailable. Skipping scan. Retry every $LocalPingRetrySeconds seconds." "Yellow"
                 Write-FileLog "Local internet unavailable; skip scan/connect"
@@ -814,66 +869,56 @@ try {
                     $ConsecutiveFailures = 0
 
                     # Keep the working tunnel alive and periodically verify
-                    # real internet connectivity through the SOCKS5 proxy.
-while ($true) {
-    Start-Sleep -Seconds $HealthCheckInterval
+                    # warp=on/plus through the SOCKS5 proxy.
+                    while ($true) {
+                        Start-Sleep -Seconds $HealthCheckInterval
 
-    # Gate: if the host itself is offline, do NOT count this as a
-    # tunnel failure. Wait for local internet to come back instead
-    # of kicking a healthy endpoint out of the pool.
-    if (!(Test-LocalInternet)) {
-        Write-Log "Local internet down during health check; skipping failure count." "Yellow"
-        Write-FileLog "Health check skipped: local internet down"
-        $ConsecutiveFailures = 0
-        continue
-    }
+                        if (!(Test-LocalInternet)) {
+                            Write-Log "Local internet down during health check; skipping failure count." "Yellow"
+                            Write-FileLog "Health check skipped: local internet down"
+                            $ConsecutiveFailures = 0
+                            continue
+                        }
 
-    if (!$script:CurrentProcess) {
-        Write-Log "Active process reference lost; full re-scan required." "Red"
-        break
-    }
+                        if (!$script:CurrentProcess) {
+                            Write-Log "Active process reference lost; full re-scan required." "Red"
+                            break
+                        }
 
-    $script:CurrentProcess.Refresh()
+                        $script:CurrentProcess.Refresh()
 
-    if ($script:CurrentProcess.HasExited) {
-        Write-Log "WARP process exited unexpectedly; full re-scan required." "Red"
-        Write-FileLog "FAIL process exited endpoint=$Endpoint"
-        $script:CurrentProcess = $null
-        break
-    }
+                        if ($script:CurrentProcess.HasExited) {
+                            Write-Log "WARP process exited unexpectedly; full re-scan required." "Red"
+                            Write-FileLog "FAIL process exited endpoint=$Endpoint"
+                            $script:CurrentProcess = $null
+                            break
+                        }
 
-    if (!(Test-SocksListening -IP "127.0.0.1" -Port $ListenPort)) {
-        Write-Log "SOCKS5 listener disappeared; full re-scan required." "Red"
-        Write-FileLog "FAIL SOCKS listener disappeared endpoint=$Endpoint"
-        break
-    }
+                        if (!(Test-SocksListening -IP "127.0.0.1" -Port $ListenPort)) {
+                            Write-Log "SOCKS5 listener disappeared; full re-scan required." "Red"
+                            Write-FileLog "FAIL SOCKS listener disappeared endpoint=$Endpoint"
+                            break
+                        }
 
-    Write-Log "Health check: testing $Endpoint" "Cyan"
-    $ProxyAddress = "socks5h://127.0.0.1:$ListenPort"
+                        Write-Log "Health check: testing $Endpoint (warp on/plus gate)" "Cyan"
+                        $ProxyAddress = "socks5h://127.0.0.1:$ListenPort"
 
-    if (Test-WarpConnectivity -ProxyAddress $ProxyAddress -URL $TestURL) {
-        $ConsecutiveFailures = 0
-        Write-Log "Health check OK. Endpoint remains active." "Green"
-        continue
-    }
+                        if (Test-WarpNodeHealthy -ProxyAddress $ProxyAddress -URL $TestURL) {
+                            $ConsecutiveFailures = 0
+                            Write-Log "Health check OK. Endpoint remains active." "Green"
+                            continue
+                        }
 
-    $ConsecutiveFailures++
-    Write-Log "Health failure $ConsecutiveFailures / $HealthFailureThreshold" "Yellow"
+                        Write-Log "Health check BAD: no warp=on/plus seen. Switching node now." "Red"
+                        Write-FileLog "FAIL node unhealthy (warp gate) endpoint=$Endpoint"
+                        break
+                    }
 
-    if ($ConsecutiveFailures -ge $HealthFailureThreshold) {
-        Write-Log "Health threshold reached. Stop tunnel and re-scan all endpoints." "Red"
-        Write-FileLog "FAIL health threshold reached endpoint=$Endpoint"
-        break
-    }
-}
-                    # Stop the old endpoint before the next scan/start.
                     Stop-CurrentWarp
                     break
                 }
 
                 if ($FoundWorkingEndpoint) {
-                    # The endpoint either failed its health check or exited.
-                    # Always restart the scan from MASQUE priority.
                     break
                 }
             }
